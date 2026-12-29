@@ -20,9 +20,15 @@ const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || 'https://power-dialer-bac
 
 // Twilio credentials from environment (never hardcode secrets)
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
+const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_API_KEY = process.env.TWILIO_API_KEY;
 const TWILIO_API_SECRET = process.env.TWILIO_API_SECRET;
 const TWILIO_TWIML_APP_SID = process.env.TWILIO_TWIML_APP_SID;
+
+const twilioClient =
+  TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN
+    ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+    : null;
 
 // Firebase Admin SDK targeting infinite-leads-crm-13d86 / infinite-leads-db
 let adminAuth = null;
@@ -82,6 +88,93 @@ function parseClientIdentity(fromField) {
   return m ? { workspaceId: m[1], uid: m[2] } : null;
 }
 
+const OPT_OUT_KEYWORDS = new Set([
+  'STOP',
+  'STOPALL',
+  'UNSUBSCRIBE',
+  'CANCEL',
+  'END',
+  'QUIT',
+  'REVOKE',
+  'OPTOUT',
+]);
+
+function isOptOutMessage(body) {
+  const firstWord = String(body || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .split(/\s+/)[0];
+  return OPT_OUT_KEYWORDS.has(firstWord);
+}
+
+function suppressionDocId(workspaceId, e164) {
+  const digits = String(e164 || '').replace(/\D/g, '');
+  return `${workspaceId}_${digits}`;
+}
+
+async function isNumberSuppressed(workspaceId, phoneRaw, leadData = null) {
+  if (leadData?.dnc === true || leadData?.smsOptOut === true) return true;
+  const e164 = formatUsPhone(phoneRaw);
+  if (!workspaceId || !e164) return false;
+  const snap = await db.collection('suppressions').doc(suppressionDocId(workspaceId, e164)).get();
+  return snap.exists && snap.data()?.permanent === true;
+}
+
+async function recordPermanentSuppression({
+  workspaceId,
+  phone,
+  reason,
+  sourceText = '',
+  leadId = null,
+  actorUid = 'system',
+}) {
+  const e164 = formatUsPhone(phone);
+  if (!workspaceId || !e164) return null;
+
+  const now = FieldValue.serverTimestamp();
+  const supId = suppressionDocId(workspaceId, e164);
+  const supRef = db.collection('suppressions').doc(supId);
+  const batch = db.batch();
+
+  batch.set(
+    supRef,
+    {
+      workspaceId,
+      phone: e164,
+      channels: { sms: true, voice: true },
+      permanent: true,
+      reason,
+      sourceText: String(sourceText || '').slice(0, 200),
+      leadId,
+      createdBy: actorUid,
+      suppressedAt: now,
+    },
+    { merge: true }
+  );
+
+  // Flag every lead in this workspace that shares the phone number
+  const matchingLeads = await db
+    .collection('leads')
+    .where('workspaceId', '==', workspaceId)
+    .where('phone', '==', e164)
+    .get();
+
+  matchingLeads.forEach((docSnap) => {
+    batch.update(docSnap.ref, {
+      dnc: true,
+      smsOptOut: true,
+      status: 'DNC',
+      lastDisposition: 'DNC',
+      suppressedAt: now,
+      updatedAt: now,
+    });
+  });
+
+  await batch.commit();
+  return { suppressionId: supId, matchedLeads: matchingLeads.size };
+}
+
 async function resolveWorkspaceCallerId(workspaceId, destinationE164) {
   const telSnap = await db
     .collection('workspaces')
@@ -107,6 +200,22 @@ async function resolveWorkspaceCallerId(workspaceId, destinationE164) {
       matchedAreaCode: null,
       source: 'workspace_default',
     };
+  }
+  return null;
+}
+
+async function findWorkspaceIdByTwilioNumber(toE164) {
+  const normalized = formatUsPhone(toE164);
+  if (!normalized) return null;
+
+  const settingsSnap = await db.collectionGroup('settings').get();
+  for (const docSnap of settingsSnap.docs) {
+    if (docSnap.id !== 'telephony') continue;
+    const cfg = docSnap.data() || {};
+    const localNumbers = Object.values(cfg.localPresenceNumbers || {}).map(formatUsPhone);
+    if (formatUsPhone(cfg.defaultCallerId) === normalized || localNumbers.includes(normalized)) {
+      return docSnap.ref.parent.parent?.id || null;
+    }
   }
   return null;
 }
@@ -162,7 +271,9 @@ function resolveDispositionTransition(disposition, lead, pipelineStages = []) {
           status: 'DNC',
           lastDisposition: 'DNC',
           dnc: true,
+          smsOptOut: true,
           outcome: 'lost',
+          suppressedAt: FieldValue.serverTimestamp(),
           callAttempts: FieldValue.increment(1),
         },
         task: {
@@ -221,6 +332,9 @@ app.post('/api/leads', async (req, res) => {
       return res.status(400).json({ error: 'Workspace has no default pipeline/stage configured.' });
     }
 
+    const formattedPhone = phone ? formatUsPhone(phone) : '';
+    const suppressed = formattedPhone ? await isNumberSuppressed(workspaceId, formattedPhone) : false;
+
     const now = FieldValue.serverTimestamp();
     const docRef = await db.collection('leads').add({
       workspaceId,
@@ -229,22 +343,23 @@ app.post('/api/leads', async (req, res) => {
       title: property || name || 'New Webhook Lead',
       contactName: name || 'Unknown Contact',
       ...(property ? { address: property } : {}),
-      ...(phone ? { phone: formatUsPhone(phone) } : {}),
+      ...(formattedPhone ? { phone: formattedPhone } : {}),
       ...(email ? { email } : {}),
+      ...(suppressed ? { dnc: true, smsOptOut: true, status: 'DNC', suppressedAt: now } : {}),
       source: source || 'Zapier Webhook',
       dateAdded: new Date().toISOString().split('T')[0],
       customFields: customFields && typeof customFields === 'object' ? customFields : {},
       createdAt: now,
       updatedAt: now,
     });
-    res.status(200).json({ success: true, id: docRef.id });
+    res.status(200).json({ success: true, id: docRef.id, suppressed });
   } catch (err) {
     console.error('Error writing lead to Firestore:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Authenticated Call Disposition endpoint: updates lead stage/status + creates follow-up task + call log
+// Authenticated Call Disposition endpoint: updates lead stage/status + follow-up task + permanent DNC suppression
 app.post('/api/dispositions', requireAuth, async (req, res) => {
   try {
     const { leadId, disposition, notes = '', callbackAt = null, callSid = null, durationSec = null } = req.body || {};
@@ -314,6 +429,20 @@ app.post('/api/dispositions', requireAuth, async (req, res) => {
     });
 
     await batch.commit();
+
+    // Write permanent phone-level suppression record when marked DNC
+    let suppression = null;
+    if (disposition === 'DNC' && lead.phone) {
+      suppression = await recordPermanentSuppression({
+        workspaceId: req.user.workspaceId,
+        phone: lead.phone,
+        reason: 'dnc_disposition',
+        sourceText: notes || 'DNC call disposition',
+        leadId,
+        actorUid: req.user.uid,
+      });
+    }
+
     return res.status(200).json({
       ok: true,
       leadId,
@@ -321,9 +450,108 @@ app.post('/api/dispositions', requireAuth, async (req, res) => {
       disposition,
       taskId: taskRef.id,
       dueAt: dueDate.toISOString(),
+      suppression,
     });
   } catch (err) {
     console.error('Error recording disposition:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Inbound Twilio SMS webhook: handles STOP / UNSUBSCRIBE opt-outs immediately & permanently
+app.post('/sms/webhook', async (req, res) => {
+  try {
+    if (!db) return res.status(503).send('Database unavailable');
+    if (!TWILIO_AUTH_TOKEN) {
+      return res.status(503).send('TWILIO_AUTH_TOKEN is not configured');
+    }
+
+    const signature = req.headers['x-twilio-signature'] || '';
+    const fullUrl = new URL(req.originalUrl, PUBLIC_BASE_URL).toString();
+    const isValidSig = twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, fullUrl, req.body || {});
+    if (!isValidSig) {
+      return res.status(403).send('Invalid Twilio signature');
+    }
+
+    const from = formatUsPhone(req.body?.From);
+    const to = formatUsPhone(req.body?.To);
+    const body = String(req.body?.Body || '');
+    const twiml = new twilio.twiml.MessagingResponse();
+
+    if (from && to && isOptOutMessage(body)) {
+      const workspaceId = await findWorkspaceIdByTwilioNumber(to);
+      if (workspaceId) {
+        await recordPermanentSuppression({
+          workspaceId,
+          phone: from,
+          reason: 'sms_stop',
+          sourceText: body,
+          actorUid: 'twilio_sms_webhook',
+        });
+      } else {
+        console.warn(`Opt-out SMS from ${from} to unmapped Twilio number ${to}`);
+      }
+      twiml.message('You have been unsubscribed and will no longer receive messages or calls from us.');
+    }
+
+    return res.type('text/xml').send(twiml.toString());
+  } catch (err) {
+    console.error('Error handling inbound SMS webhook:', err);
+    return res.status(500).send('Internal error');
+  }
+});
+
+// Authenticated Outbound SMS endpoint with mandatory pre-send suppression/DNC check
+app.post('/api/sms/send', requireAuth, async (req, res) => {
+  try {
+    if (!twilioClient) {
+      return res.status(503).json({ error: 'Twilio messaging client is not configured.' });
+    }
+
+    const { to, body, leadId = null } = req.body || {};
+    if (!to || !body || !String(body).trim()) {
+      return res.status(400).json({ error: 'Destination phone ("to") and message "body" are required.' });
+    }
+
+    const formattedTo = formatUsPhone(to);
+    let leadData = null;
+
+    if (leadId) {
+      const leadSnap = await db.collection('leads').doc(leadId).get();
+      if (!leadSnap.exists || leadSnap.data()?.workspaceId !== req.user.workspaceId) {
+        return res.status(404).json({ error: 'Lead not found in your workspace.' });
+      }
+      leadData = leadSnap.data();
+    }
+
+    // Pre-send suppression check (phone-level + lead-level)
+    const suppressed = await isNumberSuppressed(req.user.workspaceId, formattedTo, leadData);
+    if (suppressed) {
+      return res.status(403).json({
+        error: 'Number is permanently suppressed (DNC / SMS Opt-Out).',
+        code: 'SUPPRESSED_NUMBER',
+      });
+    }
+
+    const resolved = await resolveWorkspaceCallerId(req.user.workspaceId, formattedTo);
+    if (!resolved?.callerId) {
+      return res.status(400).json({ error: 'No outbound SMS/caller ID configured for this workspace.' });
+    }
+
+    const message = await twilioClient.messages.create({
+      from: resolved.callerId,
+      to: formattedTo,
+      body: String(body).trim(),
+    });
+
+    return res.status(200).json({
+      ok: true,
+      sid: message.sid,
+      from: resolved.callerId,
+      to: formattedTo,
+    });
+  } catch (err) {
+    console.error('Error sending SMS:', err);
     return res.status(500).json({ error: err.message });
   }
 });
@@ -349,19 +577,25 @@ app.post('/voice', async (req, res) => {
       return res.type('text/xml').send(response.toString());
     }
 
+    let leadData = null;
     if (leadId) {
       const leadSnap = await db.collection('leads').doc(leadId).get();
       if (!leadSnap.exists || leadSnap.data()?.workspaceId !== identity.workspaceId) {
         response.say('Lead not found in your workspace.');
         return res.type('text/xml').send(response.toString());
       }
-      if (leadSnap.data()?.dnc === true) {
-        response.say('This lead is marked Do Not Call.');
-        return res.type('text/xml').send(response.toString());
-      }
+      leadData = leadSnap.data();
     }
 
     const formattedTo = formatUsPhone(to);
+
+    // Pre-dial suppression check (blocks both lead-level DNC and phone-level suppressions)
+    const suppressed = await isNumberSuppressed(identity.workspaceId, formattedTo, leadData);
+    if (suppressed) {
+      response.say('This number is permanently suppressed on the Do Not Call list.');
+      return res.type('text/xml').send(response.toString());
+    }
+
     const resolved = await resolveWorkspaceCallerId(identity.workspaceId, formattedTo);
     if (!resolved?.callerId) {
       response.say('No outbound caller ID is configured for your workspace.');
